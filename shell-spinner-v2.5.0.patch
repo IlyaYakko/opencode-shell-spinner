@@ -1,0 +1,259 @@
+diff --git a/packages/tui/src/component/session-tabs.tsx b/packages/tui/src/component/session-tabs.tsx
+index b4097c9bb2..494907aeba 100644
+--- a/packages/tui/src/component/session-tabs.tsx
++++ b/packages/tui/src/component/session-tabs.tsx
+@@ -60,6 +60,7 @@ export const TAB_SPINNERS = {
+   arcs: { frames: ["◜", "◝", "◞", "◟"], interval: 120 },
+   quadrants: { frames: ["◴", "◷", "◶", "◵"], interval: 120 },
+   line: { frames: ["|", "/", "-", "\\"], interval: 120 },
++  mini: { frames: ["◜", "◝", "◞", "◟"], interval: 240 },
+ }
+ export type TabSpinner = keyof typeof TAB_SPINNERS
+ 
+@@ -107,6 +108,7 @@ export const EMPTY_SESSION_TAB_STATUS: SessionTabsStatus = {
+   promptPulse: 0,
+   attention: false,
+   busy: false,
++  shellWait: false,
+   renaming: false,
+ }
+ export type SessionTabsController = Pick<ContextController, "tabs" | "current" | "select" | "close" | "move"> & {
+@@ -129,6 +131,10 @@ function tabFeedbackColor(status: SessionTabsStatus, theme: ReturnType<typeof us
+   return undefined
+ }
+ 
++function shellWaitActive(status: SessionTabsStatus) {
++  return status.shellWait && !status.busy && !status.attention && status.unread === undefined
++}
++
+ function TabIndicator(props: {
+   status: SessionTabsStatus
+   label: string
+@@ -147,6 +153,7 @@ function TabIndicator(props: {
+   attributes?: number
+ }) {
+   const runs = () => props.status.busy && !props.status.attention
++  const waits = () => shellWaitActive(props.status)
+   const pending = createMemo(() => props.status.busy || Boolean(props.status.attention))
+   const unread = createMemo(() => Boolean(props.status.unread) && !pending())
+   const unreadColor = createMemo<RGBA>((previous) => (unread() ? props.unreadColor : previous), props.unreadColor)
+@@ -169,12 +176,12 @@ function TabIndicator(props: {
+     const flash = Math.max(0, 1 - Math.abs(opacity - 0.8) / 0.2)
+     return tint(props.backgroundColor, tint(unreadColor(), props.flashColor, flash * 0.3), Math.min(1, opacity / 0.8))
+   }
+-  const spinner = () => TAB_SPINNERS[props.spinner ?? "dots"]
++  const spinner = () => (runs() ? TAB_SPINNERS[props.spinner ?? "dots"] : TAB_SPINNERS.mini)
+   const label = () => {
+     if (props.numbers) return props.label
+     if (props.status.attention === "permission") return "!"
+     if (props.status.attention === "question") return "?"
+-    if (runs()) return spinner().frames[0]
++    if (runs() || waits()) return spinner().frames[0]
+     if (props.label === "+") return "+"
+     if (props.status.unread || fading()) return TAB_UNREAD_MARKERS[props.unreadMarker ?? "small-dot"]
+     return props.idleLabel ?? ""
+@@ -189,7 +196,7 @@ function TabIndicator(props: {
+       paddingRight={props.centered ? 0 : 1}
+     >
+       <Show
+-        when={runs() && props.animations && !props.numbers}
++        when={(runs() || waits()) && props.animations && !props.numbers}
+         fallback={
+           <text fg={color()} selectable={false} attributes={props.attributes}>
+             {label()}
+@@ -785,7 +792,7 @@ function VerticalSessionTabs(props: {
+                     ? foreground()
+                     : tint(idleNumber(), tint(theme.text.base, pulseBackground(), 0.25), Number(selected()))
+                 const color = tabFeedbackColor(status(), theme) ?? tint(base, glowHue(), numberGlow.value().level)
+-                const runningColor = runs() ? activeNumber() : color
++                const runningColor = runs() || shellWaitActive(status()) ? activeNumber() : color
+                 return sweepLevel() === 0
+                   ? tint(runningColor, theme.text.base, numberIgnition.value().level)
+                   : tint(runningColor, theme.text.base, Math.max(numberIgnition.value().level, 0.35 * sweepLevel()))
+@@ -950,7 +957,7 @@ function VerticalSessionTabs(props: {
+                             ? theme.text.base
+                             : props.numbers
+                               ? numberColor()
+-                              : (tabFeedbackColor(status(), theme) ?? (runs() ? activeNumber() : foreground()))
++                              : (tabFeedbackColor(status(), theme) ?? (runs() || shellWaitActive(status()) ? activeNumber() : foreground()))
+                         }
+                         unreadColor={tabFeedbackColor(status(), theme) ?? unreadColor()}
+                         backgroundColor={pulseBackground()}
+@@ -1625,7 +1632,7 @@ function HorizontalSessionTabs(props: {
+               hovered() === tab.sessionID && !selected()
+                 ? foreground()
+                 : tint(idleNumber(), tint(theme.text.base, background(), 0.25), selection())
+-            const color = runs() ? activeNumber() : (feedback ?? tint(base, unreadColor(), activity()))
++            const color = runs() || shellWaitActive(status()) ? activeNumber() : (feedback ?? tint(base, unreadColor(), activity()))
+             // The number brightens faintly as the running sweep passes beneath it.
+             return tint(color, theme.text.base, Math.max(numberIgnition.value().level, 0.15 * sweepLevel()))
+           }
+diff --git a/packages/tui/src/context/session-tabs.tsx b/packages/tui/src/context/session-tabs.tsx
+index 9f40cff42e..968a46ced7 100644
+--- a/packages/tui/src/context/session-tabs.tsx
++++ b/packages/tui/src/context/session-tabs.tsx
+@@ -53,6 +53,8 @@ const empty = (): TabsState => ({ tabs: [], unread: {} })
+ const TAB_PREFETCH_DELAY = 300
+ const VIEW_RETRY_DELAY = 250
+ const VIEW_RETRY_MAX_DELAY = 5_000
++const SHELL_WAIT_MS = 60_000
++const SHELL_CLOCK_MS = 1_000
+ 
+ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimpleContext({
+   name: "SessionTabs",
+@@ -79,6 +81,9 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
+     })
+     const fallback = empty()
+     const [promptPulses, setPromptPulses] = createSignal<Record<string, number>>({})
++    const [clock, setClock] = createSignal(Date.now())
++    const clockTimer = setInterval(() => setClock(Date.now()), SHELL_CLOCK_MS)
++    onCleanup(() => clearInterval(clockTimer))
+     let history: SessionTabHistory = { entries: [], index: -1 }
+     // User-closed tabs eligible for reopening; in-memory like history, deleted sessions pruned.
+     const [closedTabs, setClosedTabs] = createSignal<ClosedSessionTab[]>([])
+@@ -162,26 +167,45 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
+     const status = (sessionID: string) => {
+       const session = root(sessionID)
+       const members = family(session)
++      const info = data.session.get(session)
++      // Unread reads the root session only: background subagent completions wake the parent,
++      // whose own idle transition then carries the signal.
++      const unread = !isUnread(session)
++        ? undefined
++        : info?.outcome === "failed"
++          ? ("error" as const)
++          : ("activity" as const)
++      const attention = members.some((id) => (data.session.permission.list(id)?.length ?? 0) > 0)
++        ? ("permission" as const)
++        : members.some((id) => (data.session.form.list(id)?.length ?? 0) > 0)
++          ? ("question" as const)
++          : (false as const)
++      // Parked synthetic context (user shells, plan reminders) stays pending without execution; only work counts as busy.
++      const busy = members.some(
++        (id) =>
++          data.session.status(id) === "running" ||
++          data.session.pending.list(id).some((item) => item.type !== "synthetic"),
++      )
++      // Attention and unread have their own indicator/colour priority; the mini spinner only fills an
++      // otherwise-idle tab. Read the clock only when a running shell in this family exists, so idle
++      // tabs without shells never subscribe to the 1 s tick.
++      const shellWait =
++        !busy &&
++        !attention &&
++        unread === undefined &&
++        info !== undefined &&
++        (data.shell.list(info.location) ?? []).some(
++          (shell) =>
++            shell.status === "running" &&
++            members.includes(shell.metadata.sessionID) &&
++            clock() - shell.time.started >= SHELL_WAIT_MS,
++        )
+       return {
+-        // Unread reads the root session only: background subagent completions wake the parent,
+-        // whose own idle transition then carries the signal.
+-        unread: !isUnread(session)
+-          ? undefined
+-          : data.session.get(session)?.outcome === "failed"
+-            ? ("error" as const)
+-            : ("activity" as const),
++        unread,
+         promptPulse: promptPulses()[session] ?? 0,
+-        attention: members.some((id) => (data.session.permission.list(id)?.length ?? 0) > 0)
+-          ? ("permission" as const)
+-          : members.some((id) => (data.session.form.list(id)?.length ?? 0) > 0)
+-            ? ("question" as const)
+-            : (false as const),
+-        // Parked synthetic context (user shells, plan reminders) stays pending without execution; only work counts as busy.
+-        busy: members.some(
+-          (id) =>
+-            data.session.status(id) === "running" ||
+-            data.session.pending.list(id).some((item) => item.type !== "synthetic"),
+-        ),
++        attention,
++        busy,
++        shellWait,
+         renaming: data.session.title.pending(session),
+       }
+     }
+diff --git a/packages/tui/test/component/session-tabs-status.test.tsx b/packages/tui/test/component/session-tabs-status.test.tsx
+index 58b4b01464..25ad0c537f 100644
+--- a/packages/tui/test/component/session-tabs-status.test.tsx
++++ b/packages/tui/test/component/session-tabs-status.test.tsx
+@@ -8,6 +8,7 @@ import { ConfigProvider, useConfig, type Info } from "../../src/config"
+ import {
+   EMPTY_SESSION_TAB_STATUS,
+   SessionTabs,
++  TAB_SPINNERS,
+   type SessionTabsController,
+   type SessionTabsStatus,
+ } from "../../src/component/session-tabs"
+@@ -132,6 +133,12 @@ for (const orientation of ["horizontal", "vertical"] as const) {
+         .indexOf("First")
+       const states: { status: Partial<SessionTabsStatus>; label: string }[] = [
+         { status: { busy: true }, label: SPINNER_FRAMES[0] },
++        { status: { shellWait: true }, label: TAB_SPINNERS.mini.frames[0] },
++        { status: { shellWait: true, busy: true }, label: SPINNER_FRAMES[0] },
++        { status: { shellWait: true, attention: "question" }, label: "?" },
++        { status: { shellWait: true, attention: "permission" }, label: "!" },
++        { status: { shellWait: true, unread: "activity" }, label: "\u2022" },
++        { status: { shellWait: true, unread: "error" }, label: "\u2022" },
+         { status: { busy: true, attention: "question" }, label: "?" },
+         { status: { busy: true, attention: "permission" }, label: "!" },
+         { status: { unread: "activity" }, label: "\u2022" },
+diff --git a/packages/tui/test/context/session-tabs.test.tsx b/packages/tui/test/context/session-tabs.test.tsx
+index 76d86a381f..27b9149082 100644
+--- a/packages/tui/test/context/session-tabs.test.tsx
++++ b/packages/tui/test/context/session-tabs.test.tsx
+@@ -747,6 +747,52 @@ test("closing a session whose tab another TUI closed selects its former neighbou
+   }
+ })
+ 
++test("shellWait marks an idle tab with a shell running at least 60s", async () => {
++  const setup = await renderSessionTabs("first")
++
++  try {
++    await wait(() => setup.tabs.tabs().some((tab) => tab.sessionID === "first"))
++    await wait(() => setup.data.session.get("first") !== undefined)
++    expect(setup.tabs.status("first").shellWait).toBe(false)
++
++    const now = Date.now()
++    const shell = (id: string, started: number) => ({
++      id,
++      status: "running" as const,
++      command: "sleep 600",
++      cwd: directory,
++      shell: "/bin/sh",
++      file: "/tmp/opencode-shell",
++      metadata: { sessionID: "first" },
++      time: { started },
++    })
++    // A fresh shell is within the 60 s grace period.
++    setup.emit({
++      id: "evt_shell_fresh",
++      created: now,
++      type: "shell.created",
++      data: { info: shell("sh_fresh", now - 5_000) },
++    } as never)
++    await wait(() => setup.data.shell.list().some((item) => item.id === "sh_fresh"))
++    expect(setup.tabs.status("first").shellWait).toBe(false)
++
++    // A long-running shell in the same session family flips the flag.
++    setup.emit({
++      id: "evt_shell_old",
++      created: now,
++      type: "shell.created",
++      data: { info: shell("sh_old", now - 61_000) },
++    } as never)
++    await wait(() => setup.tabs.status("first").shellWait)
++
++    // Exited/deleted shells stop the indicator.
++    setup.emit({ id: "evt_shell_exit", created: now, type: "shell.exited", data: { id: "sh_old" } } as never)
++    await wait(() => !setup.tabs.status("first").shellWait)
++  } finally {
++    await setup.destroy()
++  }
++})
++
+ test("user prompt admissions pulse an already-busy background tab", async () => {
+   const setup = await renderSessionTabs("background", { persisted: ["background"] })
+ 
